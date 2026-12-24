@@ -24,6 +24,9 @@ npm-debug.log*
 # Local editor/agent configuration
 .claude/
 
+# The project's Obsidian vault: private notes with their own local git history
+Driftwing Vault/
+
 # Build output
 dist/
 dist-single/
