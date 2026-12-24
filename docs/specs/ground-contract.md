@@ -178,11 +178,16 @@ ground.albedo       // vec3 node, linear: ground, rock, flowers, tint sweep, str
 ground.normalView   // vec3 node, view space, unit length
 ground.roughness    // float node
 ground.sweep        // { colorA, colorB, params }: uniform arrays the vegetation sweep reads too
-ground.setSweep(slot, tintSweep)
-ground.setStripes(slot, stripes)
+ground.setSweep(slot, tintSweep)     // a resolved overlay's `tintSweep`
+ground.clearSweep(slot)              // before the slots are filled again
+ground.setStripes(slot, stripes)     // a resolved overlay's `stripes`
+ground.isReady()    // false until the detail textures are made; the loading fade waits for it
 ground.update()     // once per frame, no allocation
 ground.dispose()
 ```
+
+`params` holds per slot: x = sweep period (s), y = wave length (m), z = 1 while a sweep uses the slot, w = the
+number of stripe colours. `isReadyAround` in `terrain.js` answers false while `ground.isReady()` does.
 
 ## 7. Checks for part A (`tools/lab/terrain.mjs`, node only)
 
