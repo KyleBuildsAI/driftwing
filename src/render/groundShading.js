@@ -105,6 +105,11 @@ export function createGroundShading(ctx) {
       slotParams.array[slot].z = 0;
     },
 
+    /** The loading fade waits until this answers true (terrain.js, isReadyAround). */
+    isReady() {
+      return true;
+    },
+
     update() {},
     dispose() {},
   };
