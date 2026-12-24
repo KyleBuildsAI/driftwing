@@ -65,13 +65,16 @@
 import { createHash } from 'node:crypto';
 import { CONFIG, WORLD_OPTIONS } from '../../src/core/config.js';
 import { createWorldGen } from '../../src/world/worldgen.js';
+import { FLOWER_COVERAGE } from '../../src/world/groundBlend.js';
+import { createLegacyChunkBuilder } from '../../src/dev/legacyChunkMesh.js';
+import { chunkMeshBytes, chunkMeshViews, edgeVertex } from '../../src/world/chunkMeshLayout.js';
 import { createChunkBuilder } from '../../src/world/chunkBuilder.js';
 import { hashSiteList, validateSitePreset } from '../../src/world/placement.js';
 import { STAMP_TYPES, stampReach } from '../../src/world/stamps.js';
 import { PRESETS } from '../../src/spawns/presets/index.js';
 import { FIXTURE_STAMP_TYPE, TERRAIN_FIXTURES } from '../../src/dev/terrainFixtures.js';
 import { WATER_FIXTURES } from '../../src/dev/waterFixtures.js';
-import { overlayHashLine } from '../../src/world/overlays.js';
+import { overlayHashLine, stripeAt, sweepPhase, OVERLAY_SWEEP_WEIGHT_MAX } from '../../src/world/overlays.js';
 import { waterOutlineContains } from '../../src/world/waters.js';
 import {
   buildChunkMesh, checkSeam, checkSkirtAttachment, compareMeshBuffers, drainSteps, extractEdges, meshHeightAt, seamPairApplies, terrainBuilderConfig,
@@ -157,6 +160,14 @@ function fixtureWorld(seed) {
   return createWorldGen(seed, { ...WORLD_OPTIONS, presets: TERRAIN_FIXTURES });
 }
 
+function legacyMeshViews(builder, lod) {
+  const count = builder.vertexCount(lod);
+  return {
+    positions: new Float32Array(count * 3), normals: new Float32Array(count * 3),
+    colors: new Float32Array(count * 3), overlays: new Float32Array(count * 4),
+  };
+}
+
 // ---- phase1 ------------------------------------------------------------------------------------------
 /** The 20,000 fixed sample points of the phase1 digests: [x, z] for heights (collision at +1.37, -2.11). */
 const PHASE1_POINTS = (() => {
@@ -180,7 +191,7 @@ function phase1Digest(world) {
     ground[index] = world.groundHeight(x + 1.37, z - 2.11);
   }
   const hash = (array) => createHash('sha256').update(Buffer.from(array.buffer, array.byteOffset, array.byteLength)).digest('hex');
-  const builder = createChunkBuilder(world, BUILDER_CONFIG);
+  const builder = createLegacyChunkBuilder(world, BUILDER_CONFIG);
   const meshHash = createHash('sha256');
   for (const [cx, cz] of [[0, 0], [3, -2], [-7, 5], [40, 11], [-23, -31]]) {
     for (let lod = 0; lod < 4; lod++) {
@@ -990,7 +1001,7 @@ const WATER_OPTIONS = Object.freeze({ ...WORLD_OPTIONS, presets: WATER_FIXTURES 
 
 /** The real presets' world as Phase 2 built it: meshes of every LOD, scatter and the site-list hash. */
 function phase2RealDigest(world) {
-  const builder = createChunkBuilder(world, BUILDER_CONFIG);
+  const builder = createLegacyChunkBuilder(world, BUILDER_CONFIG);
   const hash = createHash('sha256');
   for (const [cx, cz] of [[0, 0], [3, -2], [-7, 5], [40, 11], [-23, -31], [12, 30]]) {
     for (let lod = 0; lod < 4; lod++) {
@@ -1181,13 +1192,155 @@ testPhase3Worlds();
 testOverlays();
 testWaterStamps();
 testBenchmark();
+runGroundMetrics();
 
 let failed = 0;
 for (const result of results) {
   if (!result.pass) failed++;
-  if (VERBOSE || !result.pass || result.test === 'benchmark') {
+  if (VERBOSE || !result.pass || result.test === 'benchmark' || result.test === 'ground') {
     process.stdout.write(`${result.pass ? 'PASS' : 'FAIL'}  [${result.test}] ${result.name}${result.detail ? `: ${result.detail}` : ''}\n`);
   }
 }
 process.stdout.write(`terrain lab: ${results.length - failed}/${results.length} checks passed in ${Math.round((Date.now() - started) / 1000)} s\n`);
 process.exit(failed === 0 ? 0 : 1);
+
+// ---- smooth ground -----------------------------------------------------------------------------------
+/** Reproducible, widely separated samples. The centre must be well inside a biome; the whole chunk counts. */
+function groundSamples(world) {
+  const random = mulberry32(163);
+  const seen = new Set();
+  const climate = {};
+  const weights = new Float64Array(5);
+  const mountains = [];
+  const chunks = world.BIOMES.map(() => []);
+  for (let i = 0; i < 100000 && (mountains.length < 48 || chunks.some((group) => group.length < 512)); i++) {
+    const cx = Math.floor((random() - 0.5) * 480);
+    const cz = Math.floor((random() - 0.5) * 480);
+    const id = cx + cz * 480;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const x = (cx + 0.5) * CHUNK;
+    const z = (cz + 0.5) * CHUNK;
+    world.climate(x, z, climate);
+    world.biomeWeights(climate.temperature, climate.moisture, weights);
+    const biome = weights.findIndex((weight) => weight >= 0.9);
+    if (biome < 0) continue;
+    if (chunks[biome].length < 512) chunks[biome].push({ cx, cz, lod: 0 });
+    // Same mountain height cut as worldgen.findNearest.
+    if (biome === 0 && mountains.length < 48 && world.heightAt(x, z) >= 320) mountains.push({ cx, cz });
+  }
+  return { mountains, chunks };
+}
+
+function colourStep(colours, a, b) {
+  const r = colours[a] - colours[b];
+  const g = colours[a + 1] - colours[b + 1];
+  const bDiff = colours[a + 2] - colours[b + 2];
+  return Math.sqrt(r * r + g * g + bDiff * bDiff);
+}
+
+function timedMesh(builder, job, output) {
+  const start = performance.now();
+  drainSteps(builder.buildMesh(job, output));
+  return performance.now() - start;
+}
+
+function runGroundMetrics() {
+  const world = createWorldGen('GROUND-1', PHASE1_OPTIONS);
+  const { mountains, chunks } = groundSamples(world);
+  const builder = createChunkBuilder(world, BUILDER_CONFIG);
+  const legacy = createLegacyChunkBuilder(world, BUILDER_CONFIG);
+  const n = CONFIG.LOD_RESOLUTIONS[0];
+  const side = n + 1;
+  const triangleArea = (CHUNK / n) ** 2 / 2;
+  const mesh = chunkMeshViews(new ArrayBuffer(chunkMeshBytes(n)), n);
+  const old = legacyMeshViews(legacy, 0);
+  const linear = new Float32Array(side * side * 3);
+  const meadow = world.PALETTES[4];
+  const flower = [0, 1, 2].map((c) => (meadow[9 + c] + meadow[12 + c] + meadow[15 + c]) / 3);
+  const times = [];
+  const previousTimes = [];
+  let steps = 0;
+  let previousSteps = 0;
+  let samples = 0;
+  for (const { key, index } of world.BIOMES) {
+    let area = 0;
+    const sum = [0, 0, 0];
+    const previous = [0, 0, 0];
+    for (const [k, job] of chunks[index].entries()) {
+      // Alternate first mover and reuse both output buffers, as in a flying worker. Drop warmup pairs.
+      const oldMs = k % 2 ? timedMesh(legacy, job, old) : 0;
+      const ms = timedMesh(builder, job, mesh);
+      const previousMs = k % 2 ? oldMs : timedMesh(legacy, job, old);
+      if (k >= BENCH_WARMUP && k < 64) {
+        times.push(ms);
+        previousTimes.push(previousMs);
+      }
+      // Decode in linear RGB, including the expected flower colour. Each lattice edge counts once.
+      const colours = mesh.groundColors;
+      for (let v = 0; v < side * side; v++) {
+        const cover = FLOWER_COVERAGE * (colours[4 * v + 3] / 255);
+        for (let c = 0; c < 3; c++) linear[v * 3 + c] = (colours[4 * v + c] / 255) ** 2 * (1 - cover) + flower[c] * cover;
+        if (k >= 64) continue;
+        if (v % side) steps += colourStep(linear, 3 * v, 3 * (v - 1));
+        if (v >= side) steps += colourStep(linear, 3 * v, 3 * (v - side));
+      }
+      if (k < 64) samples++;
+      for (let q = 0; q < n * n; q++) {
+        const face = 18 * q;
+        if (k < 64) {
+          // First triangle shares edges with the second in this quad, the one north and the one west.
+          previousSteps += colourStep(old.colors, face, face + 9);
+          if (q % n) previousSteps += colourStep(old.colors, face, face - 9);
+          if (q >= n) previousSteps += colourStep(old.colors, face, face - 18 * n + 9);
+        }
+        // Compare the exact same gentle triangles at their centroids, including the old real face hashes.
+        const v = (q + Math.floor(q / n)) * 3;
+        for (let t = 0; t < 2; t++) {
+          const offset = face + t * 9;
+          if (old.normals[offset + 1] <= 0.8) continue;
+          area += triangleArea;
+          for (let c = 0; c < 3; c++) {
+            sum[c] += (linear[v + 3 + c] + linear[v + 3 * side + c] + linear[v + t * 3 * (side + 1) + c]) / 3;
+            previous[c] += old.colors[offset + c];
+          }
+        }
+      }
+      if (k >= 63 && area >= 4e6) break;
+    }
+    const errors = sum.map((value, c) => value / previous[c] - 1);
+    check('ground', `${key}: gentle ground RGB parity within 6%`, area >= 4e6 && errors.every((error) => Math.abs(error) <= 0.06),
+      `${round(area / 1e6, 2)} km2, RGB ${errors.map((error) => round(error * 100, 2) + '%').join(', ')}`);
+  }
+  const step = steps / (samples * 2 * n * side);
+  const previousStep = previousSteps / (samples * (3 * n * n - 2 * n));
+  check('ground', 'confetti: mean neighbour colour step at most a quarter of legacy', step <= previousStep * 0.25,
+    `${round(step, 5)} vs ${round(previousStep, 5)}, ratio ${round(step / previousStep)} over ${samples} chunks`);
+  const cost = median(times);
+  const previousCost = median(previousTimes);
+  check('ground', 'LOD0 build time within 1.15x legacy', cost <= 1.15 * previousCost,
+    `median ${round(cost)} vs ${round(previousCost)} ms/chunk, ratio ${round(cost / previousCost)} over ${times.length} pairs`);
+
+  let reference;
+  for (const [lod, resolution] of CONFIG.LOD_RESOLUTIONS.entries()) {
+    const output = chunkMeshViews(new ArrayBuffer(chunkMeshBytes(resolution)), resolution);
+    const count = (resolution + 1) ** 2;
+    const sums = [0, 0, 0];
+    for (const { cx, cz } of mountains) {
+      drainSteps(builder.buildMesh({ cx, cz, lod }, output));
+      for (let v = 0; v < count; v++) {
+        sums[0] += output.groundWeights[v * 4 + 3];
+        sums[1] += output.groundWeights[v * 4 + 2];
+        sums[2] += output.groundWeights[v * 4];
+      }
+    }
+    const means = sums.map((value) => value / (255 * count * mountains.length));
+    if (lod === 0) {
+      reference = means;
+      continue;
+    }
+    const delta = Math.max(...means.map((value, i) => Math.abs(value - reference[i])));
+    check('ground', `LOD${lod} mountain rock, snow, grass means within 0.05 of LOD0`, mountains.length >= 40 && delta <= 0.05,
+      `${means.map((v) => round(v, 4)).join(', ')} vs ${reference.map((v) => round(v, 4)).join(', ')}, max delta ${round(delta, 4)} over ${mountains.length} chunks`);
+  }
+}

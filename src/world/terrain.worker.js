@@ -2,45 +2,37 @@
 // Vite's ?worker&inline import, so it also works inside the single-file build.
 import { createWorldGen } from './worldgen.js';
 import { createChunkBuilder } from './chunkBuilder.js';
+import { chunkMeshBytes, chunkMeshViews } from './chunkMeshLayout.js';
 
 let builder = null;
+let lodResolutions = null;
 function drain(steps) {
   let progress = steps.next();
   while (!progress.done) progress = steps.next();
 }
-function floatBuffer(candidate, floats) {
-  return candidate instanceof ArrayBuffer && candidate.byteLength === floats * 4 ? candidate : new ArrayBuffer(floats * 4);
+function ensureBuffer(candidate, bytes) {
+  return candidate instanceof ArrayBuffer && candidate.byteLength === bytes ? candidate : new ArrayBuffer(bytes);
 }
 self.onmessage = (event) => {
   const message = event.data;
   try {
     if (message.type === 'init') {
       builder = createChunkBuilder(createWorldGen(message.seed, message.options), message.config);
+      lodResolutions = message.config.lodResolutions;
       self.postMessage({ type: 'ready' });
     } else if (message.type === 'mesh') {
       const started = performance.now();
-      const floats = builder.vertexCount(message.lod) * 3;
-      message.position = floatBuffer(message.position, floats);
-      message.normal = floatBuffer(message.normal, floats);
-      message.color = floatBuffer(message.color, floats);
-      message.overlay = floatBuffer(message.overlay, (floats / 3) * 4);
-      const output = {
-        positions: new Float32Array(message.position),
-        normals: new Float32Array(message.normal),
-        colors: new Float32Array(message.color),
-        overlays: new Float32Array(message.overlay),
-        minY: 0,
-        maxY: 0,
-        vertexCount: 0,
-      };
+      const resolution = lodResolutions[message.lod];
+      message.data = ensureBuffer(message.data, chunkMeshBytes(resolution));
+      const output = chunkMeshViews(message.data, resolution);
       drain(builder.buildMesh(message, output));
       message.minY = output.minY;
       message.maxY = output.maxY;
       message.buildMs = performance.now() - started;
-      self.postMessage(message, [message.position, message.normal, message.color, message.overlay]);
+      self.postMessage(message, [message.data]);
     } else if (message.type === 'scatter') {
       const started = performance.now();
-      message.data = floatBuffer(message.data, message.floats);
+      message.data = ensureBuffer(message.data, message.floats * Float32Array.BYTES_PER_ELEMENT);
       drain(builder.buildScatter(message, new Float32Array(message.data)));
       message.buildMs = performance.now() - started;
       self.postMessage(message, [message.data]);

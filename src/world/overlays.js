@@ -149,7 +149,7 @@ export function validateOverlaySpec(spec, stampSpecs, where) {
     if (typeof stripes !== 'object') throw new Error(`${where}.stripes: must be null or an object`);
     if (!(isNumber(stripes.width) && stripes.width >= 4)) throw new Error(`${where}.stripes.width: must be a number of metres >= 4`);
     if (stripes.angle !== 'ridge' && !isNumber(stripes.angle)) throw new Error(`${where}.stripes.angle: must be 'ridge' or a compass heading in degrees`);
-    if (!Array.isArray(stripes.colors) || stripes.colors.length < 2 || !stripes.colors.every(isHex)) throw new Error(`${where}.stripes.colors: must be two or more sRGB hex colours`);
+    if (!Array.isArray(stripes.colors) || stripes.colors.length < 2 || stripes.colors.length > 4 || !stripes.colors.every(isHex)) throw new Error(`${where}.stripes.colors: must be two to four sRGB hex colours`);
     checkSpecies(stripes.species, `${where}.stripes.species`);
   }
   if (spec.priority !== undefined && !isNumber(spec.priority)) throw new Error(`${where}.priority: must be a number`);
@@ -252,6 +252,7 @@ export function resolveOverlays(site, specs, stamps, random, seedFor, windAngle)
       // Rows run along `angle`; stripes are counted across them.
       const along = spec.stripes.angle === 'ridge' ? { x: Math.sin(site.rotation), z: -Math.cos(site.rotation) } : compassDirection(spec.stripes.angle);
       stripes = Object.freeze({
+        slot: (sweepSlot(site.id) + index) % OVERLAY_SWEEP_SLOTS,
         width: spec.stripes.width,
         alongX: along.x,
         alongZ: along.z,

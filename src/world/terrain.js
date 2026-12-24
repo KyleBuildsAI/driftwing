@@ -4,7 +4,9 @@ import * as TSL from 'three/tsl';
 import { clamp } from '../core/util.js';
 import { CONFIG } from '../core/config.js';
 import { createChunkBuilder } from './chunkBuilder.js';
+import { buildChunkIndices, chunkMeshBytes, chunkMeshViews } from './chunkMeshLayout.js';
 import { curvatureDropNode, curvedPositionNode } from '../render/curvature.js';
+import { createGroundShading } from '../render/groundShading.js';
 import { handoffDitherNode, handoffPresenceNode } from './farField.js';
 import { OVERLAY_SWEEP_SLOTS } from './overlays.js';
 import { VEGETATION_TYPE_COUNT as SPECIES_TYPE_COUNT, speciesById } from './vegetationSpecies.js';
@@ -22,9 +24,8 @@ import { createWindSway } from '../render/windSway.js';
  *   atomically, the previous mesh stays until then (never a hole).
  * - Pooled fixed-size meshes refilled in place; skirts hide T-junction gaps.
  * - Worker-side vegetation scatter shown as pooled per-chunk InstancedMeshes.
- * - Terrain material: vertex colours, per-face normals, cloud shadows on the
- *   sun term only, a soft underwater depth gradient (faceted lighting and colour
- *   steps eased out below the waterline) and an animated shoreline foam band.
+ * - Terrain material: blended surfaces, smooth normals, cloud shadows,
+ *   a soft underwater depth gradient and an animated shoreline foam band.
  * - High altitude (Phase 3, contract g.3 / g.4): while the curvature blend is on (camera above 5 km)
  *   or the far field takes over, the chunks draw with variants of the two materials that lower every
  *   vertex by the planet curvature and keep only their share of the handoff band
@@ -44,8 +45,7 @@ export function createTerrainSystem(ctx) {
   const {
     Fn, vec2, vec3, vec4, color, uniform, texture, attribute, positionWorld, positionGeometry,
     vertexColor, smoothstep, mix, sin, cos, mod, saturate, min, abs, dot, oneMinus, modelWorldMatrix,
-    screenCoordinate, fract, floor, exp, normalize, normalView, cameraViewMatrix, fwidth, cameraPosition,
-    uniformArray, int, step, float,
+    screenCoordinate, fract, floor, exp, normalize, cameraViewMatrix, fwidth, cameraPosition, int,
   } = TSL;
 
   // ---- Tuning --------------------------------------------------------------------------
@@ -118,14 +118,11 @@ export function createTerrainSystem(ctx) {
     vegetationTypes: VEGETATION_TYPE_COUNT,
   };
 
-  function lodVertexCount(lod) {
-    const resolution = LOD_RESOLUTIONS[lod];
-    return resolution * resolution * 6 + resolution * 24;
-  }
-
   // ==========================================================================================
   // MATERIALS
   // ==========================================================================================
+  const ground = createGroundShading(ctx);
+  const { colorA: sweepColorA, colorB: sweepColorB, params: sweepParams } = ground.sweep;
   const cloudShadowTexture = ctx.textures.cloudShadow;
   /** Cloud cover over this fragment (0..1), faded to 0 at the texture border. */
   const cloudCover = Fn(() => {
@@ -206,9 +203,7 @@ export function createTerrainSystem(ctx) {
   })();
 
   /**
-   * Underwater look. Seen through the semi-transparent water, flat-shaded seabed facets would read
-   * as a harsh stair-step pattern (per-face lighting and palette steps along the depth contours).
-   * Below the waterline the face colour is pulled toward a smooth depth colour (turquoise shallows
+   * Below the waterline the ground colour is pulled toward a smooth depth colour (turquoise shallows
    * -> deep blue, ~85% by 12 m) and the lighting normal is eased toward straight up, so the seabed
    * shades as one soft gradient. The first ~3 m keep the sandy turquoise lift of the reef flats.
    */
@@ -217,37 +212,10 @@ export function createTerrainSystem(ctx) {
   const seabedFade = oneMinus(exp(seabedDepth.sub(0.8).max(0.0).div(-5.5))).mul(0.95);
   const seabedCalm = smoothstep(0.2, 2.5, seabedDepth).mul(0.92);
   const worldUpView = cameraViewMatrix.transformDirection(vec3(0, 1, 0));
-  const terrainNormalNode = normalize(mix(normalView, worldUpView, seabedCalm));
-
-  // ---- Region overlays: the chunk attribute `overlay` (x: sweep slot + weight, y: sweep phase in m,
-  // z: material id, w: stripe id), all zero outside overlays so the Phase 2 look is untouched.
-  const overlayData = attribute('overlay', 'vec4');
-  const sweepColorA = uniformArray(Array.from({ length: OVERLAY_SWEEP_SLOTS }, () => new THREE.Vector3(0, 0, 0)), 'vec3');
-  const sweepColorB = uniformArray(Array.from({ length: OVERLAY_SWEEP_SLOTS }, () => new THREE.Vector3(0, 0, 0)), 'vec3');
-  // Per slot: (period s, wave length m, 0, 0).
-  const sweepParams = uniformArray(Array.from({ length: OVERLAY_SWEEP_SLOTS }, () => new THREE.Vector4(600, 500, 0, 0)), 'vec4');
-  const sweepWeight = fract(overlayData.x);
-  const iceShare = step(0.5, overlayData.z).mul(oneMinus(step(1.5, overlayData.z)));
-  const iceColor = color(0xd4e4ef);
-
-  /**
-   * The overlay look over a vertex colour: the tint sweep (a colour wave travelling along the sweep
-   * direction, base -> colour A -> colour B as it passes), the ice sheen and a per-stripe brightness.
-   */
-  const overlayShade = Fn(([base]) => {
-    const slot = int(floor(overlayData.x));
-    const params = sweepParams.element(slot);
-    const wave = sin(overlayData.y.div(params.y).sub(uniforms.time.div(params.x)).mul(Math.PI * 2)).mul(0.5).add(0.5);
-    const ramp = mix(mix(base, sweepColorA.element(slot), saturate(wave.mul(2))), sweepColorB.element(slot), saturate(wave.mul(2).sub(1)));
-    const swept = mix(base, ramp, sweepWeight.mul(0.85));
-    const iced = mix(swept, iceColor.mul(swept.add(0.6).mul(0.65)), iceShare.mul(0.7));
-    const stripe = overlayData.w;
-    const stripeJitter = fract(sin(stripe.mul(12.9898)).mul(43758.5453)).mul(0.1).add(0.94);
-    return iced.mul(mix(float(1), stripeJitter, step(0.5, stripe)));
-  });
+  const terrainNormalNode = normalize(mix(ground.normalView, worldUpView, seabedCalm));
 
   const terrainColorNode = Fn(() => {
-    const base = overlayShade(vertexColor().rgb);
+    const base = ground.albedo;
     const heightAboveWater = positionWorld.y.sub(uniforms.waterLevel.sub(uniforms.renderOrigin.y));
     const depth = seabedDepth;
     const wetSand = oneMinus(smoothstep(0.15, 1.6, heightAboveWater)).mul(smoothstep(-0.3, 0.0, heightAboveWater));
@@ -260,11 +228,9 @@ export function createTerrainSystem(ctx) {
   // Foam catches a little light of its own so it still reads on coasts facing away from the sun.
   const terrainEmissiveNode = foamColor.mul(shoreFoam).mul(oneMinus(uniforms.nightFactor.mul(0.75)).mul(0.2));
 
-  // Ice is glossy: a lower roughness where the overlay material says ice.
-  const terrainRoughnessNode = mix(float(0.95), float(0.36), iceShare);
   const material = new THREE.MeshStandardNodeMaterial({ roughness: 0.95, metalness: 0 });
   material.colorNode = terrainColorNode;
-  material.roughnessNode = terrainRoughnessNode;
+  material.roughnessNode = ground.roughness;
   material.normalNode = terrainNormalNode;
   material.emissiveNode = terrainEmissiveNode;
   material.receivedShadowNode = cloudShadowReceiver;
@@ -282,7 +248,7 @@ export function createTerrainSystem(ctx) {
   })();
   const fadeMaterial = new THREE.MeshStandardNodeMaterial({ roughness: 0.95, metalness: 0 });
   fadeMaterial.colorNode = terrainColorNode;
-  fadeMaterial.roughnessNode = terrainRoughnessNode;
+  fadeMaterial.roughnessNode = ground.roughness;
   fadeMaterial.normalNode = terrainNormalNode;
   fadeMaterial.emissiveNode = terrainEmissiveNode;
   fadeMaterial.receivedShadowNode = cloudShadowReceiver;
@@ -328,7 +294,7 @@ export function createTerrainSystem(ctx) {
   })();
   /**
    * Broadleaf foliage turns with a tint sweep (an autumn colour wave): the same colour wave as the
-   * ground under it (overlayShade), read from the instance's own sweep slot, weight and phase
+   * ground under it, read from the instance's own sweep slot, weight and phase
    * (vegetationSweep, all zero outside a sweeping overlay, where this is the plain colour node).
    */
   const vegetationSweepColorNode = Fn(() => {
@@ -339,7 +305,7 @@ export function createTerrainSystem(ctx) {
     const params = sweepParams.element(slot);
     const wave = sin(sweep.y.div(params.y).sub(uniforms.time.div(params.x)).mul(Math.PI * 2)).mul(0.5).add(0.5);
     const ramp = mix(mix(instanceTint, sweepColorA.element(slot), saturate(wave.mul(2))), sweepColorB.element(slot), saturate(wave.mul(2).sub(1)));
-    const swept = mix(instanceTint, ramp, fract(sweep.x).mul(0.9));
+    const swept = mix(instanceTint, ramp, fract(sweep.x).mul(0.9).mul(params.z));
     return vec4(vertex.rgb.mul(mix(vec3(1.0), swept, vertex.a)).mul(cloudAlbedoDim), 1.0);
   })();
   const vegetationFadeRadius = uniform(600);
